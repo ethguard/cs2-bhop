@@ -1,20 +1,35 @@
-"""Runtime, settings, and process-attachment code for DragiWare.
+"""Runtime, settings, process-attachment, and handle-duplication code for DragiWare.
 
 The UI lives in ``cs2_bhop.py``. Keeping non-visual behavior here makes the
 application easier to maintain and test without opening a Tk window.
+
+Attachment strategy (2.3.0): instead of opening ``cs2.exe`` ourselves, we look
+for a process-object handle that another process already holds on the game
+(Steam, Steam's helper, the loader that launched it) and duplicate it into
+DragiWare with ``DuplicateHandle``.  If no usable handle exists, we fall back to
+a plain ``OpenProcess`` so the tool still works.
+
+Everything is 64-bit aware: ``HANDLE`` is declared as ``ctypes.c_void_p`` and
+``DWORD`` as ``ctypes.c_ulong`` on every prototype, so handles above
+``0x7FFFFFFF`` are not truncated to a 32-bit ``c_int``.
 """
 
 from __future__ import annotations
 
 import ctypes
 import json
+import os
 import queue
+import struct
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Iterator
 
 CHANGELOG = (
+    ("2.3.0", "Attach through a duplicated CS2 handle; no new process handle is opened."),
     ("2.2.0", "A dedicated updates workspace, live themes, and safer stable update delivery."),
     ("2.0.0", "Dashboard refresh, saved settings, presets, debug logging, and keybind controls."),
     ("1.3.0", "Added single-instance protection and per-session logs."),
@@ -59,6 +74,409 @@ PRESETS = {
     "Function Keys": {"toggle_key": 0x75, "exit_key": 0x76, "menu_toggle_key": 0x74, "menu_toggle_modifiers": 0},  # F6 / F7 / F5
     "Home + End": {"toggle_key": 0x24, "exit_key": 0x23, "menu_toggle_key": 0x74, "menu_toggle_modifiers": 0},
 }
+
+# ── process-handle layer ─────────────────────────────────────────────────────
+# Finds a process-object handle that another process already holds on cs2.exe
+# and duplicates it into this one.  The bhop loop writes nCurrentState /
+# nPreviousState, so a read-only duplicate is never enough.
+
+PROCESS_VM_OPERATION = 0x0008
+PROCESS_VM_READ = 0x0010
+PROCESS_VM_WRITE = 0x0020
+PROCESS_DUP_HANDLE = 0x0040
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+DUPLICATE_SAME_ACCESS = 0x0002
+_DESIRED_ACCESS = (
+    PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION
+)
+
+SYSTEM_EXTENDED_HANDLE_INFORMATION = 64
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+
+_HANDLE_ENTRY_SIZE = 40
+_HANDLE_ENTRY_FORMAT = "<QQQIHHII"  # Object, UniqueProcessId, HandleValue, GrantedAccess,
+#                                      CreatorBackTraceIndex, ObjectTypeIndex,
+#                                      HandleAttributes, Reserved
+_SNAPSHOT_HEADER = 16  # NumberOfHandles, Reserved (both ULONG_PTR)
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+ntdll = ctypes.WinDLL("ntdll")
+
+kernel32.OpenProcess.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong)
+kernel32.OpenProcess.restype = ctypes.c_void_p
+
+kernel32.DuplicateHandle.argtypes = (
+    ctypes.c_void_p,  # hSourceProcessHandle
+    ctypes.c_void_p,  # hSourceHandle
+    ctypes.c_void_p,  # hTargetProcessHandle
+    ctypes.POINTER(ctypes.c_void_p),  # lpTargetHandle
+    ctypes.c_ulong,  # dwDesiredAccess
+    ctypes.c_int,  # bInheritHandle
+    ctypes.c_ulong,  # dwOptions
+)
+kernel32.DuplicateHandle.restype = ctypes.c_int
+
+kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+kernel32.CloseHandle.restype = ctypes.c_int
+
+kernel32.GetProcessId.argtypes = (ctypes.c_void_p,)
+kernel32.GetProcessId.restype = ctypes.c_ulong
+
+kernel32.GetCurrentProcess.argtypes = ()
+kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+
+kernel32.QueryFullProcessImageNameW.argtypes = (
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_wchar_p,
+    ctypes.POINTER(ctypes.c_ulong),
+)
+kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+
+ntdll.NtQuerySystemInformation.argtypes = (
+    ctypes.c_ulong,
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong),
+)
+ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+
+ntdll.NtQueryObject.argtypes = (
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.c_void_p,
+    ctypes.c_ulong,
+    ctypes.POINTER(ctypes.c_ulong),
+)
+ntdll.NtQueryObject.restype = ctypes.c_long
+
+log_t = Callable[[str], None]
+
+
+def _log(sink: log_t | None, message: str) -> None:
+    if sink is not None:
+        sink(message)
+
+
+@dataclass(frozen=True)
+class DuplicatedHandle:
+    """A live handle, valid in *this* process, that refers to ``cs2.exe``."""
+
+    handle: int
+    source_pid: int
+    source_name: str
+    granted_access: int
+
+
+def _snapshot() -> tuple[bytes, int]:
+    """Return ``(raw, count)`` for the extended handle table.
+
+    The buffer is grown until ``NtQuerySystemInformation`` stops returning
+    ``STATUS_INFO_LENGTH_MISMATCH``.  The first ``ULONG_PTR`` of the buffer is
+    ``NumberOfHandles``; entries start at offset 16 and are 40 bytes each.
+    """
+    size = 1 << 20
+    while True:
+        buffer = ctypes.create_string_buffer(size)
+        needed = ctypes.c_ulong(0)
+        status = ntdll.NtQuerySystemInformation(
+            SYSTEM_EXTENDED_HANDLE_INFORMATION,
+            buffer,
+            size,
+            ctypes.byref(needed),
+        ) & 0xFFFFFFFF
+
+        if status == STATUS_INFO_LENGTH_MISMATCH:
+            size = max(needed.value + (1 << 16), size * 2)
+            if size > (1 << 30):
+                raise OSError("The system handle table is unreasonably large.")
+            continue
+        if status != 0:
+            raise OSError(f"NtQuerySystemInformation failed: NTSTATUS 0x{status:08X}")
+
+        length = needed.value if needed.value > _SNAPSHOT_HEADER else size
+        raw = ctypes.string_at(buffer, min(length, size))
+        break
+
+    if len(raw) < _SNAPSHOT_HEADER:
+        raise OSError("The handle table snapshot was truncated.")
+    count = struct.unpack_from("<Q", raw, 0)[0]
+    return raw, int(count)
+
+
+def _entries(
+    raw: bytes, count: int, type_index: int | None
+) -> Iterator[tuple[int, int, int, int]]:
+    """Yield ``(owner_pid, handle_value, granted_access, object_type_index)``."""
+    limit = min(count, (len(raw) - _SNAPSHOT_HEADER) // _HANDLE_ENTRY_SIZE)
+    for index in range(limit):
+        offset = _SNAPSHOT_HEADER + index * _HANDLE_ENTRY_SIZE
+        _object, owner_pid, handle, granted, _cbt, entry_type, _attrs, _reserved = (
+            struct.unpack_from(_HANDLE_ENTRY_FORMAT, raw, offset)
+        )
+        if not handle:
+            continue
+        if type_index is not None and entry_type != type_index:
+            continue
+        yield int(owner_pid), int(handle), int(granted), int(entry_type)
+
+
+def _snapshot_with_type() -> tuple[bytes, int, int | None]:
+    """Snapshot the handle table and resolve the Process object type index.
+
+    The probe handle must be open *before* the snapshot is taken, otherwise its
+    table entry does not exist yet and the type index cannot be recovered.
+    """
+    probe = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, os.getpid())
+    if not probe:
+        raw, count = _snapshot()
+        return raw, count, None
+    try:
+        raw, count = _snapshot()
+        probe_value = int(probe)
+        for owner_pid, handle, _granted, entry_type in _entries(raw, count, None):
+            if owner_pid == os.getpid() and handle == probe_value:
+                if _object_type_name(probe_value) == "Process":
+                    return raw, count, entry_type
+                return raw, count, None
+        return raw, count, None
+    finally:
+        kernel32.CloseHandle(probe)
+
+
+def _object_type_name(handle: int) -> str | None:
+    """Return the kernel object type name (``"Process"``, ``"File"``, …)."""
+    size = 0x400
+    while size <= 0x10000:
+        buffer = ctypes.create_string_buffer(size)
+        returned = ctypes.c_ulong(0)
+        status = ntdll.NtQueryObject(
+            ctypes.c_void_p(handle), 2, buffer, size, ctypes.byref(returned)
+        ) & 0xFFFFFFFF
+        if status == STATUS_INFO_LENGTH_MISMATCH:
+            size *= 2
+            continue
+        if status != 0:
+            return None
+        length = struct.unpack_from("<H", buffer, 0)[0]
+        text_ptr = struct.unpack_from("<Q", buffer, 8)[0]
+        if not length or not text_ptr:
+            return None
+        return ctypes.wstring_at(text_ptr, length // 2)
+    return None
+
+
+def _owner_name(pid: int) -> str:
+    """Image name of a handle-table owner.
+
+    Needs its own ``PROCESS_QUERY_LIMITED_INFORMATION`` handle: the handle we
+    open for duplication only carries ``PROCESS_DUP_HANDLE`` and is not allowed
+    to answer image queries.
+    """
+    owner = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not owner:
+        return "?"
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(len(buffer))
+        if kernel32.QueryFullProcessImageNameW(owner, 0, buffer, ctypes.byref(size)):
+            return os.path.basename(buffer.value) or "?"
+        return "?"
+    finally:
+        kernel32.CloseHandle(owner)
+
+
+def _duplicate(owner_handle: int, source_handle: int) -> int:
+    """Duplicate ``source_handle`` from ``owner_handle`` into this process.
+
+    First asks for exactly the access the bhop loop needs; if the source handle
+    is narrower than that, falls back to ``DUPLICATE_SAME_ACCESS`` and lets the
+    caller decide from the granted-access bits whether it is usable.
+    """
+    target = ctypes.c_void_p()
+    if kernel32.DuplicateHandle(
+        ctypes.c_void_p(owner_handle),
+        ctypes.c_void_p(source_handle),
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(target),
+        _DESIRED_ACCESS,
+        False,
+        0,
+    ):
+        return int(target.value or 0)
+
+    target = ctypes.c_void_p()
+    if kernel32.DuplicateHandle(
+        ctypes.c_void_p(owner_handle),
+        ctypes.c_void_p(source_handle),
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(target),
+        0,
+        False,
+        DUPLICATE_SAME_ACCESS,
+    ):
+        return int(target.value or 0)
+    return 0
+
+
+def _read_probe(handle: int) -> bool:
+    """Prove that the duplicated handle can actually read remote memory."""
+    try:
+        import pymem.memory
+        import pymem.process
+
+        modules = list(pymem.process.enum_process_module(handle))
+        if not modules:
+            return False
+        pymem.memory.read_bytes(handle, modules[0].lpBaseOfDll, 4)
+        return True
+    except Exception:
+        return False
+
+
+def find_cs2_pid(process_name: str = "cs2.exe") -> int | None:
+    """Return the PID of ``cs2.exe`` using pymem's Toolhelp snapshot."""
+    try:
+        import pymem.process
+    except ImportError:
+        return None
+    entry = pymem.process.process_from_name(process_name, exact_match=True)
+    return int(entry.th32ProcessID) if entry else None
+
+
+def acquire_cs2_handle(cs2_pid: int, log: log_t | None = None) -> DuplicatedHandle | None:
+    """Find a process handle to ``cs2_pid`` in another process and duplicate it.
+
+    Only handles that already grant ``PROCESS_VM_READ`` *and* ``PROCESS_VM_WRITE``
+    are considered — the bhop loop writes ``nCurrentState``/``nPreviousState``,
+    so a read-only duplicate would fail on the first ``write_longlong``.  Every
+    candidate is verified twice: ``GetProcessId`` must equal ``cs2_pid`` and a
+    test read of the remote module list must succeed.
+    """
+    try:
+        raw, count, type_index = _snapshot_with_type()
+    except OSError as error:
+        _log(log, f"[HANDLE] Handle-table snapshot failed: {error}")
+        return None
+
+    if type_index is None:
+        _log(log, "[HANDLE] Could not identify the Process object type index.")
+        return None
+
+    required = PROCESS_VM_READ | PROCESS_VM_WRITE
+    groups: dict[int, list[tuple[int, int]]] = {}
+    for owner_pid, handle, granted, _entry_type in _entries(raw, count, type_index):
+        if owner_pid in (0, 4, os.getpid()):
+            continue
+        if (granted & required) != required:
+            continue
+        groups.setdefault(owner_pid, []).append((granted, handle))
+
+    if not groups:
+        _log(log, "[HANDLE] No readable+writable process handle to duplicate was found.")
+        return None
+
+    _log(
+        log,
+        f"[HANDLE] Scanned {count} handles; {sum(len(v) for v in groups.values())} "
+        f"read/write process handles across {len(groups)} owners.",
+    )
+
+    owner_handles: dict[int, int] = {}
+    try:
+        candidates: list[tuple[int, int, int, str]] = []
+        for owner_pid, entries in groups.items():
+            owner = kernel32.OpenProcess(PROCESS_DUP_HANDLE, False, owner_pid)
+            if not owner:
+                continue
+            owner_handles[owner_pid] = int(owner)
+            name = _owner_name(owner_pid)
+            best_granted = max(granted for granted, _ in entries)
+            candidates.append((_owner_priority(name), -best_granted, owner_pid, name))
+
+        # Steam first, then anything else; within an owner, the widest handle first.
+        candidates.sort()
+
+        for _priority, _neg_granted, owner_pid, name in candidates:
+            owner = owner_handles[owner_pid]
+            for granted, source in sorted(groups[owner_pid], reverse=True):
+                duplicate = _duplicate(owner, source)
+                if not duplicate:
+                    continue
+                if kernel32.GetProcessId(ctypes.c_void_p(duplicate)) != cs2_pid:
+                    kernel32.CloseHandle(ctypes.c_void_p(duplicate))
+                    continue
+                if not _read_probe(duplicate):
+                    kernel32.CloseHandle(ctypes.c_void_p(duplicate))
+                    continue
+                _log(
+                    log,
+                    f"[HANDLE] Duplicated 0x{source:X} from {name} (pid {owner_pid}) "
+                    f"-> 0x{duplicate:X} | granted=0x{granted:X}.",
+                )
+                return DuplicatedHandle(duplicate, owner_pid, name, granted)
+        _log(log, "[HANDLE] Every candidate failed duplication or verification.")
+        return None
+    finally:
+        for owner in owner_handles.values():
+            kernel32.CloseHandle(ctypes.c_void_p(owner))
+
+
+def _owner_priority(name: str) -> int:
+    lowered = name.lower()
+    if lowered in ("steam.exe", "steamwebhelper.exe", "steamservice.exe"):
+        return 0
+    if lowered == "cs2.exe":
+        return 1
+    if lowered in (
+        "conhost.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "smss.exe",
+    ):
+        # System/console processes hold full-access handles to anything with a
+        # console; valid, but a poor first choice and noisy to touch.
+        return 9
+    return 3
+
+
+def pymem_from_handle(pymem_module, handle: int, process_id: int):
+    """Wrap ``handle`` in a ``pymem.Pymem`` without opening the process again.
+
+    ``Pymem()`` with no argument initialises every attribute the read/write
+    helpers need and never calls ``OpenProcess``; we then install the duplicated
+    handle and the known PID directly.
+    """
+    process = pymem_module.Pymem()
+    process.process_id = process_id
+    process.process_handle = handle
+    process.is_WoW64 = False
+    return process
+
+
+def close_handle(handle: int) -> None:
+    if handle:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def verify_write_access(process, address: int) -> bool:
+    """Read-modify-write the same bytes to prove write access works.
+
+    ``WriteProcessMemory`` fails with ``ERROR_NOACCESS`` on a read-only
+    duplicate, and this is the only reliable test short of performing a real
+    write.  Restoring the original value keeps it a no-op for the game.
+    """
+    original = process.read_bytes(address, 8)
+    process.write_bytes(address, original, 8)
+    return True
+
+
+# ── window / process helpers ─────────────────────────────────────────────────
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 # Declare return types explicitly so ctypes does not truncate 64-bit handles
@@ -228,6 +646,9 @@ class BhopWorker:
     def _event(self, kind: str, value=None):
         self.events.put((kind, value))
 
+    def _log(self, message: str):
+        self._event("log", message)
+
     def _ensure_pymem(self):
         try:
             import pymem
@@ -258,9 +679,22 @@ class BhopWorker:
             self._event("log",
                 f"[OFFSETS] Refresh rejected ({type(err).__name__}: {err}); using built-in values.")
 
+    def _attach_duplicated(self, pymem, cs2_pid: int):
+        """Try the duplicate-handle route first; return a pymem instance or None."""
+        duplicated = acquire_cs2_handle(cs2_pid, log=self._log)
+        if duplicated is None:
+            return None
+        handle = duplicated.handle
+        process = pymem_from_handle(pymem, handle, cs2_pid)
+        self._event("log",
+            f"[ATTACH] Duplicated handle 0x{handle:X} from {duplicated.source_name} "
+            f"(pid {duplicated.source_pid}) | granted=0x{duplicated.granted_access:X}.")
+        return process
+
     def run(self):
         pm = None
         client_base = None
+        hijacked_handle = 0
         stage = "initializing"
         try:
             stage = "checking dependencies"
@@ -272,19 +706,34 @@ class BhopWorker:
             stage = "refreshing offsets"
             self._fetch_offsets()
             stage = "waiting for cs2.exe"
-            while not self.stop_event.is_set() and pm is None:
-                try:
-                    pm = pymem.Pymem("cs2.exe")
-                except pymem.exception.ProcessNotFound:
+            cs2_pid = None
+            while not self.stop_event.is_set() and cs2_pid is None:
+                cs2_pid = find_cs2_pid()
+                if cs2_pid is None:
                     self.stop_event.wait(1)
-                except pymem.exception.CouldNotOpenProcess:
-                    self._event("log", "Cannot open CS2. Run the launcher as Administrator.")
-                    self._event("status", ("Administrator access required", "error"))
-                    self.stop_event.wait(2)
-            if pm is None:
+            if self.stop_event.is_set() or cs2_pid is None:
                 return
 
-            cs2_pid = int(pm.process_id)
+            self._event("log", f"[ATTACH] cs2.exe found | pid={cs2_pid}. Locating an existing handle.")
+            self._event("status", ("Duplicating CS2 handle", "waiting"))
+            stage = "duplicating cs2 handle"
+            pm = self._attach_duplicated(pymem, cs2_pid)
+            if pm is not None:
+                hijacked_handle = int(pm.process_handle)
+            else:
+                self._event("log", "[ATTACH] No duplicable CS2 handle found; falling back to OpenProcess.")
+                stage = "opening cs2.exe"
+                try:
+                    pm = pymem.Pymem(cs2_pid)
+                except pymem.exception.CouldNotOpenProcess:
+                    if find_cs2_pid() is None:
+                        self._event("log", "CS2 exited before DragiWare could attach.")
+                        self._event("close")
+                        return
+                    self._event("log", "Cannot open CS2. Run the launcher as Administrator.")
+                    self._event("status", ("Administrator access required", "error"))
+                    return
+
             self._event("log", f"[ATTACH] Connected to cs2.exe | pid={cs2_pid}.")
             self._event("status", ("Waiting for client.dll", "waiting"))
             stage = "waiting for client.dll"
@@ -311,6 +760,29 @@ class BhopWorker:
                 return
 
             self._event("log", f"[MODULE] client.dll ready | base={hex(client_base)} | wait={time.monotonic() - module_wait_started:.1f}s.")
+
+            # ── prove the duplicated handle can write, before the loop relies on it ──
+            if hijacked_handle:
+                stage = "verifying duplicated handle"
+                try:
+                    verify_write_access(pm, client_base + OFFSET_JUMP_BUTTON)
+                    pm.read_bytes(client_base, 4)
+                    self._event("log", "[ATTACH] Duplicated handle passed the read/write probe.")
+                except Exception as error:
+                    self._event("log",
+                        f"[ATTACH] Duplicated handle failed the write probe "
+                        f"({type(error).__name__}: {error}); reopening with OpenProcess.")
+                    close_handle(hijacked_handle)
+                    pm.process_handle = None
+                    hijacked_handle = 0
+                    try:
+                        pm = pymem.Pymem(cs2_pid)
+                        pm.read_bytes(client_base, 4)
+                    except Exception as second:
+                        self._event("log", f"[ATTACH] Reopen failed: {type(second).__name__}: {second}")
+                        self._event("status", ("Attach failed", "error"))
+                        return
+
             self._event("status", ("Attached — ready in game", "success"))
             self._event("attached")
             self._event("log",
@@ -444,7 +916,16 @@ class BhopWorker:
                     if client_base:
                         pm.write_longlong(client_base + OFFSET_JUMP_BUTTON,     256)
                         pm.write_longlong(client_base + OFFSET_JUMP_BUTTON + 8, 0)
-                    pm.close_process()
+                except Exception:
+                    pass
+                try:
+                    if hijacked_handle:
+                        # Explicit CloseHandle for the duplicated handle: pymem
+                        # did not create it and must not own its lifetime.
+                        close_handle(hijacked_handle)
+                        pm.process_handle = None
+                    else:
+                        pm.close_process()
                 except Exception:
                     pass
             self._event("stopped")
