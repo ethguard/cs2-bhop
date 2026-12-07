@@ -75,10 +75,10 @@ PRESETS = {
     "Home + End": {"toggle_key": 0x24, "exit_key": 0x23, "menu_toggle_key": 0x74, "menu_toggle_modifiers": 0},
 }
 
-# ── process-handle layer ─────────────────────────────────────────────────────
+
 # Finds a process-object handle that another process already holds on cs2.exe
 # and duplicates it into this one.  The bhop loop writes nCurrentState /
-# nPreviousState, so a read-only duplicate is never enough.
+
 
 PROCESS_VM_OPERATION = 0x0008
 PROCESS_VM_READ = 0x0010
@@ -446,12 +446,7 @@ def _owner_priority(name: str) -> int:
 
 
 def pymem_from_handle(pymem_module, handle: int, process_id: int):
-    """Wrap ``handle`` in a ``pymem.Pymem`` without opening the process again.
 
-    ``Pymem()`` with no argument initialises every attribute the read/write
-    helpers need and never calls ``OpenProcess``; we then install the duplicated
-    handle and the known PID directly.
-    """
     process = pymem_module.Pymem()
     process.process_id = process_id
     process.process_handle = handle
