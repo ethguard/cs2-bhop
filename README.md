@@ -1,55 +1,41 @@
-# ⚡ Velocity
+<div align="center">
 
-### The return of a classic.
+# Velocity
 
-Velocity is back. Rebuilt, improved and ready for another run.
+**A CS2 movement companion for Windows.**
 
-A free CS2 BHOP project with an active development cycle.
+[Releases](../../releases) · [Build from source](BUILD.md) · [Report an issue](../../issues)
 
----
-
-## ✦ Features
-
-- Bunny hop and edge jump
-- Regular feature improvements
-- Biweekly updates
-- Bug fixes and optimizations
-- Lightweight design
-- Free to use
-
-## ✦ Development
-
-Velocity is actively maintained.
-
-We aim to release updates every **2 weeks**, bringing improvements, fixes and new features to the project.
-
-| Update          | Schedule      |
-| --------------- | ------------- |
-| Feature updates | Every 2 weeks |
-| Bug fixes       | As needed     |
-| Major releases  | When ready    |
-
-## ✦ Getting Started
-
-1. Download the latest release.
-2. Follow the included setup instructions.
-3. Launch Velocity.
-
-To build the source on Windows, see [BUILD.md](BUILD.md).
-
-## ✦ Releases
-
-Check the [Releases](../../releases) page for the latest versions and changelogs.
-
-## ✦ Community & Support
-
-Need help or have suggestions?
-
-Join our Discord community and open a support ticket.
+</div>
 
 ---
 
-\*\*VELOCITY IS BACK.\*\*
+## Features
 
-*Better updates. Better experience. Every two weeks.* ⚡
+| Feature | What it does |
+| --- | --- |
+| **Bunny hop** | Times repeated jumps while you hold your jump key. |
+| **Edge jump** | Helps time a jump as you leave a ledge. Map collision data can take a moment to load when you enter a map for the first time. |
+| **Speed HUD** | Shows your speed in real time. The number turns green as you gain speed and red as you slow down. |
+| **HUD editor** | Lets you drag HUD elements into place. |
+| **Toggle popups** | Shows a short notification when you turn a feature on or off. |
 
+## Getting started
+
+1. Open [Releases](../../releases) and download the Windows build.
+2. Extract the full archive and follow the setup notes included with it.
+3. Launch Velocity and configure your controls.
+
+Source2Viewer CLI is required for map collision export. Check the release notes for setup instructions.
+
+## Source
+
+This repository tracks **Nyah Build 14201**. The app uses Python 3.13 and Tkinter, with a native helper for map collision. The entry point is [`engine/original_entry.py`](engine/original_entry.py). See [BUILD.md](BUILD.md) for the Windows build commands.
+
+## Reporting a bug
+
+[Open an issue](../../issues/new) and include your Velocity build, the map name, and the steps to reproduce it. A screenshot or a short clip helps with HUD and movement issues.
+
+---
+
+[MIT License](LICENSE)
