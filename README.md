@@ -30,7 +30,7 @@ Source2Viewer CLI is required for map collision export. Check the release notes 
 
 ## Source
 
-This repository tracks **Nyah Build 14201**. The app uses Python 3.13 and Tkinter, with a native helper for map collision. The entry point is [`engine/original_entry.py`](engine/original_entry.py). See [BUILD.md](BUILD.md) for the Windows build commands.
+This repository tracks **Nyah Build 14201(aka yuck.exe)**. The app uses Python 3.13 and Tkinter, with a native helper for map collision. The entry point is [`engine/original_entry.py`](engine/original_entry.py). See [BUILD.md](BUILD.md) for the Windows build commands.
 
 ## Reporting a bug
 
