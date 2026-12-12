@@ -20,9 +20,15 @@ class OriginalVelocityApp(PolishedControls, BotoxVelocityApp):
         self.editing_event = threading.Event()
         self.editor = None
         self.map_feed = None
+        self.flash_cover = None
         self.assist_status = {'edgejump': 'Waiting for connection'}
         super().__init__(root, data_dir, demo)
         root.bind('<Escape>', self.escape)
+        try:
+            from flash_cover import FlashCover
+            self.flash_cover = FlashCover(root, self.settings.path.parent / 'flash-cover.json', self.logs.append)
+        except Exception as error:
+            self.logs.append('Flash cover unavailable: ' + str(error))
         if not demo:
             data = data_dir or Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'Velocity'
             self.map_feed = MapFeed(data)
@@ -102,8 +108,17 @@ class OriginalVelocityApp(PolishedControls, BotoxVelocityApp):
         self.slider(447,352,275,'Vertical','watermark_y')
         self.button(447,415,275,34,'Drag HUD elements',self.edit_hud,primary=True)
         self.button(447,463,275,30,'Reset positions and size',self.reset_overlay)
-        self.group(126,330,295,220,'Preview')
-        self.draw_layout_preview()
+        self.group(126,330,295,220,'Flash cover')
+        self.button(140,383,267,34,'Flash cover settings',self.open_flash_cover)
+        self.text(140,440,'Color or picture over bright frames',8,DIM)
+        self.text(140,465,'Screen detection; borderless mode',8,DIM)
+
+    def open_flash_cover(self):
+        if self.flash_cover:
+            self.flash_cover.open_settings()
+        else:
+            self.status = 'Flash cover unavailable; see Activity'
+            self.draw()
 
     def draw_keybinds(self):
         self.group(126, 50, 610, 500, 'keybinds')
@@ -188,6 +203,8 @@ class OriginalVelocityApp(PolishedControls, BotoxVelocityApp):
             super().render_frame()
 
     def close(self):
+        if self.flash_cover:
+            self.flash_cover.close()
         self.stop.set()
         self.closing = True
         self.hud.toasts.close()
@@ -196,3 +213,4 @@ class OriginalVelocityApp(PolishedControls, BotoxVelocityApp):
             self.map_feed.close()
             self.map_feed = None
         super().close()
+
